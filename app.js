@@ -10,7 +10,6 @@ function h(tag, attrs, ...kids) {
     if (k === 'class') el.className = v;
     else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
     else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
-    else if (k === 'html') el.innerHTML = v;
     else el.setAttribute(k, v === true ? '' : v);
   }
   for (const c of kids.flat(9)) if (c != null && c !== false) el.append(c.nodeType ? c : document.createTextNode(String(c)));
@@ -21,13 +20,15 @@ const DESKTOP = !!TOKEN;
 const LS_KEY = 'fortress-state';
 const api = (path, body) => !DESKTOP ? webApi(path, body) : fetch('/api/' + path, {
   method: body ? 'POST' : 'GET', headers: { 'X-Token': TOKEN, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined,
-}).then(r => r.json());
+}).then(r => { if (!r.ok) throw new Error(path + ' ' + r.status); return r.json(); });
 
 // Web version: progress and settings stay on the phone (browser storage), links open in a new tab.
 async function webApi(path, body) {
   if (path === 'state') {
-    if (body) { try { localStorage.setItem(LS_KEY, JSON.stringify(body)); } catch (e) {} return { ok: true }; }
-    try { return JSON.parse(localStorage.getItem(LS_KEY) || '{}'); } catch (e) { return {}; }
+    if (body) { localStorage.setItem(LS_KEY, JSON.stringify(body)); return { ok: true }; }   // throws if storage is full/blocked → save() reports it
+    const raw = localStorage.getItem(LS_KEY);
+    try { return JSON.parse(raw || '{}'); }
+    catch { try { localStorage.setItem(LS_KEY + '-bad', raw); } catch { /* nothing more we can do */ } return {}; }
   }
   if (path === 'open') { window.open(body.url, '_blank', 'noopener'); return { ok: true }; }
   if (path === 'window') return { phone: false };
@@ -36,7 +37,7 @@ async function webApi(path, body) {
 
 function toast(msg) {
   const t = $('#toast'); t.textContent = msg; t.hidden = false;
-  clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), 1800);
+  clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), msg.length > 40 ? 4500 : 1800);
 }
 
 function gradTitle(t) {
@@ -46,13 +47,13 @@ function gradTitle(t) {
 
 /* ---------------- state ---------------- */
 let DATA = { adhkar: [], skipped: [] };
-const DEFAULTS = { arSize: 34, showEn: true, showVirtue: true, autoNext: true, theme: 'light', accent: 'violet', tahlilCount: 10 };
+const DEFAULTS = { arSize: 34, showEn: true, showVirtue: true, autoNext: true, theme: 'light', tahlilCount: 10 };
+const SESSIONS = ['morning', 'evening'];
 let S = { settings: { ...DEFAULTS }, progress: {} };
-let saveT;
 let PHONE = false; // Phone view (the window is phone-sized), desktop app only
 async function setPhone(on) {
   PHONE = on; render();                       // update the screen straight away
-  try { PHONE = (await api('window', { phone: on })).phone; } catch (e) {}
+  try { PHONE = (await api('window', { phone: on })).phone; } catch { /* the window didn't answer; keep what we showed */ }
   render();
 }
 // Maximized or stretched the window while in Phone view → that ends Phone view.
@@ -61,13 +62,54 @@ window.addEventListener('resize', () => {
   clearTimeout(phoneResizeT);
   phoneResizeT = setTimeout(() => { if (PHONE && window.innerWidth > 760) setPhone(false); }, 300);
 });
-function save() { clearTimeout(saveT); saveT = setTimeout(() => api('state', S).catch(() => {}), 250); }
+
+// Whatever was stored (or hand-edited) is brought back to a known-good shape, so a bad file can't break the page.
+function cleanState(raw) {
+  const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
+  const st = { ...DEFAULTS }, r = isObj(raw) && isObj(raw.settings) ? raw.settings : {};
+  if (Number.isFinite(+r.arSize)) st.arSize = Math.max(24, Math.min(56, Math.round(+r.arSize)));
+  for (const k of ['showEn', 'showVirtue', 'autoNext']) if (typeof r[k] === 'boolean') st[k] = r[k];
+  if (['light', 'dark', 'system'].includes(r.theme)) st.theme = r.theme;
+  if (Number.isInteger(r.tahlilCount) && r.tahlilCount > 0) st.tahlilCount = r.tahlilCount;
+  const progress = {};
+  if (isObj(raw) && isObj(raw.progress)) for (const [day, v] of Object.entries(raw.progress)) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !isObj(v)) continue;
+    const d = {};
+    for (const ses of SESSIONS) {
+      if (!isObj(v[ses])) continue;
+      const c = {};
+      for (const [id, n] of Object.entries(v[ses])) if (Number.isInteger(n) && n > 0) c[id] = n;
+      if (Object.keys(c).length) d[ses] = c;
+    }
+    if (Object.keys(d).length) progress[day] = d;
+  }
+  return { settings: st, progress };
+}
+
+// Saving: one save at a time, always of the newest state (so an older save can never land after a newer one),
+// started straight away (so closing the app right after a tap doesn't lose it).
+// LOADED stays false if the saved state could not be read: then nothing is saved, so defaults never replace real data.
+let LOADED = false, saving = false, saveAgain = false, saveWarned = false;
+async function save() {
+  if (!LOADED) return;
+  if (saving) { saveAgain = true; return; }
+  saving = true;
+  do {
+    saveAgain = false;
+    try { await api('state', S); saveWarned = false; }
+    catch { if (!saveWarned) { saveWarned = true; toast(DESKTOP ? "Couldn't save your progress. Check the app's folder isn't read-only." : "Couldn't save on this device (storage is full or blocked)."); } }
+  } while (saveAgain);
+  saving = false;
+}
 
 function today() {
   // the "day" flips at Fajr-ish (3am), so evening adhkar after midnight still count for the same evening
   const d = new Date(Date.now() - 3 * 3600e3);
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
 }
+const NONE = Object.freeze({});
+// peek: today's counts for reading (never creates anything); prog: the same for writing.
+function peek(session) { const day = S.progress[today()]; return (day && day[session]) || NONE; }
 function prog(session) {
   const day = (S.progress[today()] ||= {});
   return (day[session] ||= {});
@@ -77,17 +119,37 @@ function pruneOld() {
   for (const k of Object.keys(S.progress)) if (!keep.includes(k)) delete S.progress[k];
 }
 
+// A new day (3am) while the app stays open — on a phone it can stay open for days:
+// show the fresh day instead of yesterday's ticks, and drop days older than two weeks.
+let shownDay = '';
+function checkDay() {
+  if (!shownDay || today() === shownDay) return;
+  pruneOld();
+  const r = route(), d = defaultSession();
+  if (SESSIONS.includes(r) && r !== d) location.hash = '#/' + d;   // hashchange renders
+  else render();
+}
+function armDayTimer() {
+  const now = new Date(), next = new Date(now);
+  next.setHours(3, 0, 5, 0);
+  if (next <= now) next.setDate(next.getDate() + 1);
+  setTimeout(() => { checkDay(); armDayTimer(); }, next - now);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkDay(); });
+window.addEventListener('focus', checkDay);
+
 function listFor(session) {
   return DATA.adhkar.filter(a => a.when === 'both' || a.when === session || a.when === 'day');
 }
 function target(a) {
-  if (a.counts) return S.settings.tahlilCount || a.count;
+  if (a.counts) return a.counts.includes(S.settings.tahlilCount) ? S.settings.tahlilCount : a.count;
   return a.count;
 }
 function textFor(a, session) {
   const ev = session === 'evening';
   return { ar: (ev && a.ar_e) || a.ar, en: (ev && a.en_e) || a.en, other: a.ar_e ? (ev ? a.ar : a.ar_e) : null };
 }
+let CUR_SESSION = 'morning';
 // Words that change between the morning and evening wording, marked so they stand out.
 function diffWords(text, other, forced) {
   if (!other || other === text) return [text];
@@ -101,13 +163,8 @@ function diffWords(text, other, forced) {
   A.forEach((w, i) => { if (i) out.push(' '); out.push(keep[i] ? w : h('span', { class: 'hl', title: 'Different in the ' + (CUR_SESSION === 'evening' ? 'morning' : 'evening') }, w)); });
   return out;
 }
-let CUR_SESSION = 'morning';
-function refsFor(a) { return (a.refs_by_count && a.refs_by_count[String(target(a))]) || a.refs || []; }
-function virtueFor(a) {
-  return (a.virtue_by_count && a.virtue_by_count[String(target(a))]) || a.virtue;
-}
 function stats(session) {
-  const L = listFor(session), p = prog(session);
+  const L = listFor(session), p = peek(session);
   const done = L.filter(a => (p[a.id] || 0) >= target(a)).length;
   return { done, total: L.length };
 }
@@ -117,7 +174,6 @@ function applySettings() {
   const r = document.documentElement, st = S.settings;
   const dark = st.theme === 'dark' || (st.theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
   r.dataset.theme = dark ? 'dark' : 'light';
-  r.dataset.accent = 'violet'; // fixed, same as Let It Cook
   r.style.setProperty('--ar-size', st.arSize + 'px');
   document.body.classList.toggle('hide-en', !st.showEn);
   document.body.classList.toggle('hide-virtue', !st.showVirtue);
@@ -131,12 +187,13 @@ const NAV = [
   ['settings', '⚙', 'Settings'],
 ];
 function route() { return (location.hash.slice(2) || defaultSession()); }
+const isSession = r => SESSIONS.includes(r);
 function defaultSession() { const hr = new Date().getHours(); return hr >= 3 && hr < 14 ? 'morning' : 'evening'; }
 
 function renderNav() {
   const r = route();
   $('#nav').replaceChildren(...NAV.map(([id, ico, label]) => {
-    const st = (id === 'morning' || id === 'evening') ? stats(id) : null;
+    const st = isSession(id) ? stats(id) : null;
     return h('a', { class: r === id ? 'active' : '', href: '#/' + id },
       h('span', { class: 'ico' }, ico), label,
       st ? h('span', { class: 'cnt' }, st.done + '/' + st.total) : null);
@@ -146,7 +203,7 @@ function renderNav() {
     h('div', { class: 'minibar' }, h('i', { style: { width: (100 * s.done / s.total) + '%' } })),
   ];
   $('#bottomnav').replaceChildren(...NAV.map(([id, ico, label]) => {
-    const st = (id === 'morning' || id === 'evening') ? stats(id) : null;
+    const st = isSession(id) ? stats(id) : null;
     return h('a', { class: r === id ? 'active' : '', href: '#/' + id },
       h('span', { class: 'ico' }, ico), h('span', { class: 'lb' }, label === 'All adhkar' ? 'All' : label),
       st ? h('span', { class: 'cnt' + (st.done === st.total ? ' done' : '') }, st.done === st.total ? '✓' : st.done + '/' + st.total) : null);
@@ -163,11 +220,12 @@ function renderNav() {
 }
 
 function render() {
+  shownDay = today();
   applySettings();
   renderNav();
   const r = route(), v = $('#view');
   v.replaceChildren();
-  if (r === 'morning' || r === 'evening') renderSession(v, r);
+  if (isSession(r)) renderSession(v, r);
   else if (r === 'all') renderAll(v);
   else if (r === 'settings') renderSettings(v);
 }
@@ -178,15 +236,16 @@ let current = null; // id of the dhikr the keyboard acts on
 
 function renderSession(v, session) {
   CUR_SESSION = session;
-  const L = listFor(session), p = prog(session), st = stats(session);
+  const L = listFor(session), p = peek(session), st = stats(session);
   const title = session === 'morning' ? 'Morning adhkar' : 'Evening adhkar';
   const sub = session === 'morning' ? 'From Fajr until sunrise · ' + L.length + ' adhkar' : 'From Asr until Maghrib · ' + L.length + ' adhkar';
   v.append(h('div', { class: 'page-head' },
     h('div', null, gradTitle(title), h('div', { class: 'sub' }, sub)),
     h('div', { class: 'actions' },
       h('button', { class: 'btn secondary small', onclick: () => {
-        if (!Object.keys(p).length) return;
-        for (const k of Object.keys(p)) delete p[k];
+        const day = S.progress[today()];
+        if (!day || !day[session] || !Object.keys(day[session]).length) return;
+        delete day[session];
         save(); render(); toast('Started over');
       } }, '↺ Start over'))));
 
@@ -201,14 +260,13 @@ function renderSession(v, session) {
     h('div', { class: 't' }, session === 'morning' ? 'Morning adhkar complete' : 'Evening adhkar complete'),
     h('div', { class: 's' }, 'Your progress resets on its own tomorrow.')));
 
-  let lastGroup = null;
+  let dayLabel = false;
   L.forEach((a, i) => {
-    const group = a.when === 'day' ? 'Any time in the day' : (a.when === session ? (session === 'morning' ? 'Morning only' : 'Evening only') : null);
-    if (group && group !== lastGroup && a.when === 'day') v.append(h('div', { class: 'section-label' }, group));
-    lastGroup = group;
+    if (a.when === 'day' && !dayLabel) { dayLabel = true; v.append(h('div', { class: 'section-label' }, 'Any time in the day')); }
     v.append(card(a, i + 1, session));
   });
-  if (!current || !L.some(a => a.id === current) || (p[current] || 0) >= target(L.find(a => a.id === current))) pickCurrent(session, false);
+  const cur = L.find(a => a.id === current);
+  if (!cur || (p[cur.id] || 0) >= target(cur)) pickCurrent(session);
   markCurrent();
   v.append(h('div', { class: 'keys' }, h('kbd', null, 'Space'), ' count   ', h('kbd', null, 'Backspace'), ' undo   ', h('kbd', null, '↑'), ' ', h('kbd', null, '↓'), ' move'));
 }
@@ -217,12 +275,12 @@ function ringSvg(n, t) {
   const R = 18, C = 2 * Math.PI * R, f = t ? Math.min(1, n / t) : 0;
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   s.setAttribute('viewBox', '0 0 42 42'); s.setAttribute('class', 'ring');
-  s.innerHTML = `<defs><linearGradient id="ringgrad" x1="0" x2="1"><stop offset="0" stop-color="#7c3aed"/><stop offset="1" stop-color="#c046f0"/></linearGradient></defs><circle class="bg" cx="21" cy="21" r="${R}"/><circle class="fg" cx="21" cy="21" r="${R}" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - f)}"/>`;
+  s.innerHTML = `<circle class="bg" cx="21" cy="21" r="${R}"/><circle class="fg" cx="21" cy="21" r="${R}" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - f)}"/>`;
   return s;
 }
 
 function card(a, no, session) {
-  const p = prog(session), n = p[a.id] || 0, t = target(a), done = n >= t;
+  const p = peek(session), n = p[a.id] || 0, t = target(a), done = n >= t;
   const tx = textFor(a, session);
   const chips = [];
   chips.push(h('span', { class: 'chip acc' }, t === 1 ? 'Once' : a.rounds ? t + ' rounds' : t + '×'));
@@ -248,9 +306,9 @@ function card(a, no, session) {
       h('p', { class: 'd-en' }, tx.en)],
     a.virtues ? h('div', { class: 'd-virtue d-virtues' }, h('b', null, 'Virtue'),
         a.virtues.map(([head, txt]) => h('div', { class: 'vrow' }, h('div', { class: 'vh' }, head), h('div', null, txt))))
-      : virtueFor(a) ? h('div', { class: 'd-virtue' }, h('b', null, 'Virtue'), virtueFor(a)) : null,
+      : a.virtue ? h('div', { class: 'd-virtue' }, h('b', null, 'Virtue'), a.virtue) : null,
     h('div', { class: 'd-foot' },
-      h('div', { class: 'refs' }, refsFor(a).map(r => r.url
+      h('div', { class: 'refs' }, (a.refs || []).map(r => r.url
         ? h('a', { class: 'ref', title: 'Open on ' + new URL(r.url).host, onclick: () => api('open', { url: r.url }) }, r.label + ' ↗')
         : h('span', { class: 'ref' }, r.label))),
       a.counts ? h('div', { class: 'seg', title: 'How many times' }, a.counts.map(c =>
@@ -264,27 +322,38 @@ function card(a, no, session) {
 }
 
 function count(id, session, d) {
-  const L = listFor(session), a = L.find(x => x.id === id); if (!a) return;
-  const p = prog(session), t = target(a), n = p[id] || 0;
+  if (today() !== shownDay) { checkDay(); return; }            // the day rolled over since the page was drawn: show the new day first
+  const L = listFor(session), idx = L.findIndex(x => x.id === id), a = L[idx]; if (!a) return;
+  const p = prog(session), t = target(a), n = Math.min(p[id] || 0, t);   // min: the target can have been lowered (1× / 10× / 100×)
   if (d > 0 && n >= t) return;
-  p[id] = Math.max(0, Math.min(t, n + d));
-  if (!p[id]) delete p[id];
+  const now = Math.max(0, Math.min(t, n + d));
+  if (now) p[id] = now; else delete p[id];
   current = id;
   save();
-  const justDone = d > 0 && p[id] === t;
-  const y = $('#main').scrollTop;
-  render();
-  $('#main').scrollTop = y;
-  const el = $('#d-' + id); if (el && d > 0) { el.classList.remove('pop'); void el.offsetWidth; el.classList.add('pop'); }
-  if (justDone && S.settings.autoNext) {
-    const idx = L.indexOf(a);
+  const old = $('#d-' + id), hadFocus = !!old && old.contains(document.activeElement);
+  if ((n >= t) !== (now >= t)) {
+    // finished or un-finished: the progress bar, the menu counts and the "all done" card change too
+    const y = $('#main').scrollTop;
+    render();
+    $('#main').scrollTop = y;
+  } else if (old) {
+    // a plain count: only this card changes, so only this card is redrawn
+    old.replaceWith(card(a, idx + 1, session));
+    markCurrent();
+  }
+  const el = $('#d-' + id);
+  if (el && d > 0) el.classList.add('pop');
+  // keep the keyboard on this card's button while it still has counts left; once it is finished,
+  // let go so Space / Enter move on to the next card
+  if (el && hadFocus && now < t) { const b = $('.tap', el); if (b) b.focus({ preventScroll: true }); }
+  if (d > 0 && now === t && S.settings.autoNext) {
     const next = L.slice(idx + 1).concat(L.slice(0, idx)).find(x => (p[x.id] || 0) < target(x));
     if (next) { current = next.id; markCurrent(); scrollToCard(next.id); }
   }
 }
 
 function pickCurrent(session) {
-  const L = listFor(session), p = prog(session);
+  const L = listFor(session), p = peek(session);
   const next = L.find(x => (p[x.id] || 0) < target(x));
   current = next ? next.id : (L[0] && L[0].id);
 }
@@ -299,13 +368,17 @@ function scrollToCard(id) {
 
 document.addEventListener('keydown', e => {
   const r = route();
-  if (r !== 'morning' && r !== 'evening') return;
-  if (e.target.closest && e.target.closest('input,textarea')) return;
-  const L = listFor(r), i = L.findIndex(a => a.id === current);
+  if (!isSession(r) || e.ctrlKey || e.altKey || e.metaKey) return;
+  const tgt = e.target instanceof Element ? e.target : null;
+  // a focused button or field handles its own keys (Space/Enter press the button); Enter on a link follows the link
+  if (tgt && tgt.closest('button,input,textarea,select')) return;
+  if (tgt && e.code === 'Enter' && tgt.closest('a[href]')) return;
+  const L = listFor(r); if (!L.length) return;
   if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); if (current) count(current, r, 1); }
   else if (e.code === 'Backspace') { e.preventDefault(); if (current) count(current, r, -1); }
   else if (e.code === 'ArrowDown' || e.code === 'ArrowUp') {
     e.preventDefault();
+    const i = L.findIndex(a => a.id === current);
     const j = Math.max(0, Math.min(L.length - 1, i + (e.code === 'ArrowDown' ? 1 : -1)));
     current = L[j].id; markCurrent(); scrollToCard(current);
   }
@@ -331,7 +404,7 @@ function renderAll(v) {
   v.append(h('div', { class: 'panel' },
     h('h2', null, 'Left out'),
     h('p', { class: 'hint' }, 'In the book, but not included because they were marked weak in your copy.'),
-    h('ul', { class: 'skipped' }, DATA.skipped.map(s => h('li', null, 'No. ' + s.book + ' — ' + s.why)))));
+    h('ul', { class: 'skipped' }, (DATA.skipped || []).map(s => h('li', null, 'No. ' + s.book + ' — ' + s.why)))));
 }
 
 /* ---------------- settings ---------------- */
@@ -369,18 +442,56 @@ function renderSettings(v) {
 }
 
 /* ---------------- start ---------------- */
-if (!DESKTOP && 'serviceWorker' in navigator && location.protocol === 'https:') {
-  navigator.serviceWorker.register('sw.js').catch(() => {});
+// Phone/web version: works offline through sw.js. When a new version has been downloaded it takes over:
+// if you have only just opened the app and not touched it, the page refreshes itself; otherwise it shows next time.
+let touched = false;
+if (!DESKTOP && 'serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+  const hadWorker = !!navigator.serviceWorker.controller;
+  addEventListener('pointerdown', () => { touched = true; }, { once: true });
+  addEventListener('keydown', () => { touched = true; }, { once: true });
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadWorker) return;                                   // first install, nothing to refresh
+    let again = false;
+    try { again = sessionStorage.getItem('fortress-reloaded') === '1'; sessionStorage.setItem('fortress-reloaded', '1'); } catch { again = true; }
+    if (!touched && !again && performance.now() < 15000) location.reload();
+    else toast('Updated. You will see the new version next time you open the app.');
+  });
+  navigator.serviceWorker.register('sw.js').catch(() => { /* offline support is optional */ });
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function loadState() {
+  for (let i = 0; i < 3; i++) {
+    try { const st = await api('state'); LOADED = true; return st; }
+    catch { await sleep(300); }
+  }
+  return null;   // LOADED stays false → nothing gets saved over the real file
+}
+function fatal(msg) {
+  $('#view').replaceChildren(h('div', { class: 'panel' },
+    h('h2', null, "The app couldn't load"),
+    h('p', { class: 'hint' }, msg),
+    h('button', { class: 'btn', onclick: () => location.reload() }, 'Try again')));
 }
 
 (async function start() {
-  const [data, state] = await Promise.all([fetch('adhkar.json').then(r => r.json()), api('state').catch(() => ({}))]);
-  DATA = data;
-  try { PHONE = (await api('window')).phone; } catch (e) {}
-  S = { settings: { ...DEFAULTS, ...(state.settings || {}) }, progress: state.progress || {} };
-  pruneOld();
-  if (!location.hash) location.hash = '#/' + defaultSession();
-  if (window.matchMedia) matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => S.settings.theme === 'system' && applySettings());
-  await document.fonts.load('34px IndoPak');
-  render();
+  try {
+    const [data, state] = await Promise.all([
+      fetch('adhkar.json').then(r => { if (!r.ok) throw new Error('adhkar.json ' + r.status); return r.json(); }),
+      loadState()]);
+    if (!data || !Array.isArray(data.adhkar) || !data.adhkar.length) throw new Error('the adhkar list is empty');
+    DATA = data;
+    S = cleanState(state);
+    pruneOld();
+    if (DESKTOP) { try { PHONE = (await api('window')).phone; } catch { /* stays off */ } }
+    if (!location.hash) location.hash = '#/' + defaultSession();
+    if (window.matchMedia) matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => S.settings.theme === 'system' && applySettings());
+    // wait for the Arabic font so the text doesn't jump, but never more than 3 seconds
+    await Promise.race([document.fonts.load('34px IndoPak').catch(() => {}), sleep(3000)]);
+    render();
+    armDayTimer();
+    if (!LOADED) $('#notice').hidden = false;
+  } catch (e) {
+    fatal(String((e && e.message) || e));
+  }
 })();

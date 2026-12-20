@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="light" data-accent="violet">
+<html lang="en" data-theme="light" data-accent="violet" data-theme-pref="">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -11,6 +11,14 @@
 <link rel="icon" href="icon-192.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <title>Fortress of the Muslim</title>
+<script>
+/* Dark mode before the first paint (no light flash). The desktop app fills in data-theme-pref; the web version reads its saved settings. */
+(function () {
+  var r = document.documentElement, p = r.getAttribute('data-theme-pref');
+  try { if (!p) p = (JSON.parse(localStorage.getItem('fortress-state') || '{}').settings || {}).theme; } catch (e) { p = ''; }
+  if (p === 'dark' || (p === 'system' && window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches)) r.setAttribute('data-theme', 'dark');
+})();
+</script>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -26,7 +34,9 @@
   <main id="main"><div id="view"></div></main>
 </div>
 <nav id="bottomnav"></nav>
+<div id="notice" hidden>Your saved progress couldn't be read, so nothing will be saved right now. Close the app and open it again.</div>
 <div id="toast" hidden></div>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><linearGradient id="ringgrad" x1="0" x2="1"><stop offset="0" stop-color="#7c3aed"/><stop offset="1" stop-color="#c046f0"/></linearGradient></defs></svg>
 <script src="app.js"></script>
 </body>
 </html>
